@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>IaC Planner</title>
+  <style>
+    body { background:#1a1a2e; color:#eee; font-family:Arial; padding:20px; }
+    h2   { color:#4f8ef7; }
+    .row { display:flex; gap:16px; margin-bottom:16px; }
+    .box { background:#16213e; padding:14px; border-radius:8px; flex:1; }
+    .box h3 { color:#a78bfa; margin:0 0 10px; font-size:13px; }
+    input, select { width:100%; padding:6px; margin-bottom:6px; background:#0f3460; color:#eee; border:1px solid #4f8ef7; border-radius:4px; font-size:12px; box-sizing:border-box; }
+    button { width:100%; padding:7px; margin-bottom:5px; border:none; border-radius:4px; font-size:12px; font-weight:bold; cursor:pointer; }
+    .bl { background:#4f8ef7; color:#fff; }
+    .bg { background:#22c55e; color:#fff; }
+    .bp { background:#a78bfa; color:#fff; }
+    .by { background:#f59e0b; color:#fff; }
+    .br { background:#ef4444; color:#fff; }
+    #graph { background:#0f3460; border-radius:8px; margin-bottom:14px; }
+    svg { width:100%; height:280px; display:block; }
+    #log { background:#000; color:#22c55e; font-family:monospace; font-size:12px; padding:10px; border-radius:8px; height:130px; overflow-y:auto; }
+    .err { color:#ef4444; } .warn { color:#f59e0b; } .inf { color:#38bdf8; }
+  </style>
+</head>
+<body>
+
+<h2>⚡ IaC Dependency Planner</h2>
+
+<div class="row">
+  <div class="box">
+    <h3>Add Resource</h3>
+    <input id="rname" placeholder="Name (e.g. database)" />
+    <select id="rtype">
+      <option>VPC</option><option>Subnet</option><option>SecurityGroup</option>
+      <option>EC2</option><option>RDS</option><option>S3</option>
+      <option>ALB</option><option>Route53</option>
+    </select>
+    <button class="bl" onclick="addResource()">+ Add</button>
+    <button class="by" onclick="loadDemo()">⚡ Demo</button>
+    <button class="br" onclick="clearAll()">✕ Clear</button>
+  </div>
+
+  <div class="box">
+    <h3>Add Dependency</h3>
+    <select id="dfrom"><option value="">-- FROM --</option></select>
+    <select id="dto"><option value="">-- TO --</option></select>
+    <button class="bl" onclick="addDep()">→ Add Dependency</button>
+  </div>
+
+  <div class="box">
+    <h3>Operations</h3>
+    <button class="bp" onclick="doPlan()">📋 Plan</button>
+    <button class="bg" onclick="doApply()">▶ Apply</button>
+    <button class="by" onclick="doRollback()">↩ Rollback</button>
+    <button class="br" onclick="doDestroy()">💣 Destroy</button>
+  </div>
+
+  <div class="box">
+    <h3>Analysis</h3>
+    <select id="isel"><option value="">-- Resource --</option></select>
+    <button class="bl" onclick="doImpact()">BFS Impact</button>
+    <button class="by" onclick="doCycle()">DFS Cycle Check</button>
+  </div>
+</div>
+
+<div id="graph">
+  <svg id="svg">
+    <defs>
+      <marker id="arr" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto">
+        <polygon points="0 0,8 3,0 6" fill="#4f8ef7"/>
+      </marker>
+    </defs>
+    <g id="elines"></g>
+    <g id="enodes"></g>
+  </svg>
+</div>
+
+<div id="log"><div>$ IaC Planner ready.</div></div>
+
+<script>
+  var res = [], deps = [], stack = [];
+
+  function lg(msg, cls) {
+    var d = document.createElement("div");
+    d.textContent = msg;
+    if (cls) d.className = cls;
+    var l = document.getElementById("log");
+    l.appendChild(d);
+    l.scrollTop = l.scrollHeight;
+  }
+
+  function find(name) {
+    for (var i = 0; i < res.length; i++) if (res[i].name === name) return i;
+    return -1;
+  }
+
+  function neighbors(name) {
+    var r = [];
+    for (var i = 0; i < deps.length; i++) if (deps[i].from === name) r.push(deps[i].to);
+    return r;
+  }
+
+  function topoSort() {
+    var inc = {};
+    res.forEach(function(r){ inc[r.name] = 0; });
+    deps.forEach(function(d){ inc[d.to]++; });
+    var q = [], done = [], order = [];
+    res.forEach(function(r){ if (inc[r.name] === 0) q.push(r.name); });
+    while (q.length) {
+      var cur = q.shift(); order.push(cur); done.push(cur);
+      neighbors(cur).forEach(function(nb){
+        var rem = deps.filter(function(d){ return d.to === nb && done.indexOf(d.from) === -1; }).length;
+        if (rem === 0) q.push(nb);
+      });
+    }
+    return order.length === res.length ? order : null;
+  }
+
+  function dfs(node, vis, rec) {
+    vis.push(node); rec.push(node);
+    var nb = neighbors(node);
+    for (var i = 0; i < nb.length; i++) {
+      if (vis.indexOf(nb[i]) === -1) { if (dfs(nb[i], vis, rec)) return true; }
+      else if (rec.indexOf(nb[i]) !== -1) return true;
+    }
+    rec.splice(rec.indexOf(node), 1);
+    return false;
+  }
+
+  function hasCycle() {
+    var vis = [], rec = [];
+    for (var i = 0; i < res.length; i++)
+      if (vis.indexOf(res[i].name) === -1 && dfs(res[i].name, vis, rec)) return true;
+    return false;
+  }
+
+  function statusColor(s) {
+    return { pending:"#6b7280", planned:"#a78bfa", applied:"#22c55e", destroyed:"#374151" }[s] || "#6b7280";
+  }
+
+  function updateSelects() {
+    ["dfrom","dto","isel"].forEach(function(id){
+      var sel = document.getElementById(id), cur = sel.value;
+      sel.innerHTML = '<option value="">-- select --</option>';
+      res.forEach(function(r){
+        var o = document.createElement("option");
+        o.value = o.textContent = r.name;
+        if (r.name === cur) o.selected = true;
+        sel.appendChild(o);
+      });
+    });
+  }
+
+  function render() {
+    if (!res.length) return;
+    var svg = document.getElementById("svg");
+    var W = svg.clientWidth || 800, H = 280;
+    var inc = {}; res.forEach(function(r){ inc[r.name]=0; }); deps.forEach(function(d){ inc[d.to]++; });
+    var layers = [], rem = res.map(function(r){ return r.name; });
+    while (rem.length) {
+      var layer = rem.filter(function(n){ return inc[n]===0; });
+      if (!layer.length) { layers.push(rem.slice()); break; }
+      layers.push(layer);
+      layer.forEach(function(n){ neighbors(n).forEach(function(nb){ inc[nb]--; }); rem.splice(rem.indexOf(n),1); });
+    }
+    layers.forEach(function(layer, li){
+      layer.forEach(function(name, ni){
+        var i = find(name);
+        if (i !== -1) { res[i].x = W/(layer.length+1)*(ni+1); res[i].y = H/(layers.length+1)*(li+1); }
+      });
+    });
+    document.getElementById("elines").innerHTML = "";
+    deps.forEach(function(d){
+      var f = res[find(d.from)], t = res[find(d.to)];
+      if (!f || !t) return;
+      var p = document.createElementNS("http://www.w3.org/2000/svg","path");
+      p.setAttribute("d","M"+f.x+","+f.y+" Q"+((f.x+t.x)/2)+","+(((f.y+t.y)/2)-20)+" "+t.x+","+t.y);
+      p.setAttribute("fill","none"); p.setAttribute("stroke-width","1.5");
+      p.setAttribute("stroke", f.status==="applied"&&t.status==="applied"?"#22c55e":"#4f8ef7");
+      p.setAttribute("stroke-dasharray", f.status==="applied"?"0":"4 3");
+      p.setAttribute("marker-end","url(#arr)");
+      document.getElementById("elines").appendChild(p);
+    });
+    document.getElementById("enodes").innerHTML = "";
+    res.forEach(function(r){
+      var g = document.createElementNS("http://www.w3.org/2000/svg","g");
+      g.setAttribute("transform","translate("+(r.x-55)+","+(r.y-20)+")");
+      var rect = document.createElementNS("http://www.w3.org/2000/svg","rect");
+      rect.setAttribute("width","110"); rect.setAttribute("height","40"); rect.setAttribute("rx","6");
+      rect.setAttribute("fill","#0f3460"); rect.setAttribute("stroke",statusColor(r.status)); rect.setAttribute("stroke-width","2");
+      var t1 = document.createElementNS("http://www.w3.org/2000/svg","text");
+      t1.setAttribute("x","10"); t1.setAttribute("y","16"); t1.setAttribute("fill","#fff"); t1.setAttribute("font-size","11"); t1.setAttribute("font-weight","bold");
+      t1.textContent = r.name.length>12 ? r.name.substring(0,12)+"…" : r.name;
+      var t2 = document.createElementNS("http://www.w3.org/2000/svg","text");
+      t2.setAttribute("x","10"); t2.setAttribute("y","30"); t2.setAttribute("fill","#4f8ef7"); t2.setAttribute("font-size","9");
+      t2.textContent = r.type+" · "+r.status;
+      g.appendChild(rect); g.appendChild(t1); g.appendChild(t2);
+      document.getElementById("enodes").appendChild(g);
+    });
+    updateSelects();
+  }
+
+  function addResource() {
+    var name = document.getElementById("rname").value.trim().replace(/\s+/g,"_");
+    var type = document.getElementById("rtype").value;
+    if (!name) { lg("✗ Enter a name","err"); return; }
+    if (find(name) !== -1) { lg("✗ Already exists","err"); return; }
+    res.push({name:name, type:type, status:"pending", x:0, y:0});
+    document.getElementById("rname").value = "";
+    lg("+ Added: "+name+" ["+type+"]"); render();
+  }
+
+  function addDep() {
+    var from = document.getElementById("dfrom").value, to = document.getElementById("dto").value;
+    if (!from||!to||from===to) { lg("✗ Select two different resources","err"); return; }
+    deps.push({from:from, to:to}); lg("→ "+from+" before "+to); render();
+  }
+
+  function doPlan() {
+    var order = topoSort();
+    if (!order) { lg("✗ PLAN FAILED: Cycle detected!","err"); return; }
+    lg("$ plan","inf");
+    order.forEach(function(name,i){ res[find(name)].status="planned"; lg("  "+(i+1)+". + "+name); });
+    render();
+  }
+
+  function doApply() {
+    var order = topoSort();
+    if (!order) { lg("✗ APPLY FAILED: Cycle!","err"); return; }
+    lg("$ apply","inf"); var i = 0;
+    var t = setInterval(function(){
+      if (i >= order.length) { clearInterval(t); lg("✓ Apply complete!"); return; }
+      res[find(order[i])].status = "applied"; stack.push(order[i]);
+      lg("  + "+order[i]+" ... created"); render(); i++;
+    }, 300);
+  }
+
+  function doRollback() {
+    if (!stack.length) { lg("Nothing to rollback","warn"); return; }
+    var name = stack.pop(); res[find(name)].status = "destroyed";
+    lg("↩ "+name+" destroyed","warn"); render();
+  }
+
+  function doDestroy() {
+    var order = topoSort();
+    if (!order) { lg("✗ Cycle detected","err"); return; }
+    lg("$ destroy","inf");
+    for (var i = order.length-1; i >= 0; i--) { res[find(order[i])].status="destroyed"; lg("  - "+order[i]); }
+    stack = []; render();
+  }
+
+  function doImpact() {
+    var start = document.getElementById("isel").value;
+    if (!start) { lg("✗ Select a resource","err"); return; }
+    var q = [start], vis = [start];
+    lg("$ BFS from '"+start+"':","inf");
+    var step = 0;
+    while (q.length) {
+      var cur = q.shift(); lg("  "+step+++". "+cur);
+      neighbors(cur).forEach(function(nb){ if (vis.indexOf(nb)===-1){vis.push(nb);q.push(nb);} });
+    }
+    lg((step-1)+" resource(s) affected");
+  }
+
+  function doCycle() {
+    if (hasCycle()) lg("✗ CYCLE DETECTED!","err"); else lg("✓ No cycles found.");
+  }
+
+  function loadDemo() {
+    res=[]; deps=[]; stack=[];
+    [["vpc","VPC"],["subnet","Subnet"],["security_grp","SecurityGroup"],["rds","RDS"],
+     ["ec2_backend","EC2"],["ec2_frontend","EC2"],["s3_assets","S3"],["load_balancer","ALB"],["dns","Route53"]
+    ].forEach(function(d){ res.push({name:d[0],type:d[1],status:"pending",x:0,y:0}); });
+    [["vpc","subnet"],["vpc","security_grp"],["subnet","rds"],["subnet","ec2_backend"],
+     ["subnet","ec2_frontend"],["security_grp","rds"],["security_grp","ec2_backend"],
+     ["rds","ec2_backend"],["ec2_backend","load_balancer"],["ec2_frontend","load_balancer"],
+     ["s3_assets","ec2_frontend"],["load_balancer","dns"]
+    ].forEach(function(d){ deps.push({from:d[0],to:d[1]}); });
+    lg("$ Demo loaded! Try Plan → Apply → Impact","inf"); render();
+  }
+
+  function clearAll() {
+    res=[]; deps=[]; stack=[];
+    document.getElementById("enodes").innerHTML="";
+    document.getElementById("elines").innerHTML="";
+    lg("✕ Cleared.","warn"); updateSelects();
+  }
+
+  window.addEventListener("resize", render);
+</script>
+</body>
+</html>
